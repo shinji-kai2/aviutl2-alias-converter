@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ DEFAULT_MAP = {
         "スクリプト制御": {"text": "スクリプト"},
         "音声ファイル": {"file": "ファイル"},   # 実ファイルで確認済み
     },
+    # ファイルパスが入っている項目 (初代のキー名 or AviUtl2のキー名)。存在確認の対象
+    "path_keys": ["file", "ファイル"],
     # AviUtl2で廃止された項目 (出力しない): {"エフェクト名(初代)": ["初代キー", ...]}
     "drop_keys": {
         "音声ファイル": ["動画ファイルと連携"],
@@ -176,6 +179,28 @@ def parse_exa(text: str) -> list[Obj]:
 class Report:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)   # 見つからなかったファイル
+    skipped: bool = False                              # 変換せずスキップしたか
+    check_files: bool = True
+    unverifiable_noted: bool = False
+
+
+WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+
+
+def check_path(value: str, report: Report, where: str) -> None:
+    """ファイルパスの存在確認。見つからなければ report.missing に積む。"""
+    v = value.strip()
+    if not v:
+        return  # 未指定は確認しない
+    if os.name != "nt" and WIN_PATH_RE.match(v):
+        # WindowsのパスをWindows以外で実行している場合は確認できない
+        if not report.unverifiable_noted:
+            report.notes.append("Windows以外で実行しているため、Windowsのパスの存在確認はできません（確認せずに変換します）")
+            report.unverifiable_noted = True
+        return
+    if not Path(v).exists():
+        report.missing.append(f"{where}: {v}")
 
 
 def decode_hex_text(value: str, report: Report, where: str) -> str:
@@ -231,6 +256,8 @@ def convert_effect(eff: Effect, mp: dict, report: Report, where: str, ml_style: 
         if k in mp.get("drop_keys", {}).get(old_name, []):
             continue
         new_k = key_map.get(k, k)
+        if report.check_files and (k in mp.get("path_keys", []) or new_k in mp.get("path_keys", [])):
+            check_path(v, report, where)
         out.append((new_k, v))
 
     # 数値の桁数合わせ (単純な数値のみ。"0.0,100.0,..." のような移動指定は触らない)
@@ -313,8 +340,8 @@ def load_map(path: str | None) -> dict:
     return mp
 
 
-def convert_file(src: Path, dst: Path | None, mp: dict, ml_style: str) -> Report:
-    report = Report()
+def convert_file(src: Path, dst: Path | None, mp: dict, ml_style: str, check_files: bool = True) -> Report:
+    report = Report(check_files=check_files)
     raw = src.read_bytes()
     text = decode_bytes(raw, report.warnings)
     objects = parse_exa(text)
@@ -322,6 +349,12 @@ def convert_file(src: Path, dst: Path | None, mp: dict, ml_style: str) -> Report
         report.warnings.append("オブジェクトが見つかりませんでした（エイリアス形式ではない可能性）")
         return report
     out = convert_objects(objects, mp, report, ml_style)
+    if report.missing:
+        report.skipped = True
+        for m in report.missing:
+            report.warnings.append(f"ファイルが見つかりません: {m}")
+        report.warnings.append("参照ファイルが無いため、このエイリアスは変換しませんでした")
+        return report
     if dst is not None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(out, encoding="utf-8", newline="\n")
@@ -352,19 +385,25 @@ def run_cli(args: argparse.Namespace) -> int:
 
     out_root = Path(args.output) if args.output else None
     total_warn = 0
+    skipped = 0
     for src, base in inputs:
         dst = None
         if out_root and not args.dry_run:
             dst = out_root / src.relative_to(base).with_suffix(".object")
-        rep = convert_file(src, dst, mp, args.multiline)
-        mark = "DRY" if args.dry_run or dst is None else "OK "
+        rep = convert_file(src, dst, mp, args.multiline, check_files=not args.no_check_files)
+        if rep.skipped:
+            mark = "SKIP"
+            skipped += 1
+            dst = None
+        else:
+            mark = "DRY" if args.dry_run or dst is None else "OK "
         print(f"[{mark}] {src}" + (f" -> {dst}" if dst else ""))
         for w in rep.warnings:
             print(f"    ! {w}")
         for n in rep.notes:
             print(f"    - {n}")
         total_warn += len(rep.warnings)
-    print(f"\n{len(inputs)} 件処理 / 警告 {total_warn} 件")
+    print(f"\n{len(inputs)} 件処理 / 変換しなかったもの {skipped} 件 / 警告 {total_warn} 件")
     if total_warn:
         print("警告のあるファイルは、AviUtl2で読み込んで動作を確認してください。")
     return 0
@@ -405,7 +444,10 @@ def run_gui() -> int:
         for src, base in inputs:
             dst = Path(dst_var.get()) / src.relative_to(base).with_suffix(".object")
             rep = convert_file(src, dst, mp, "continuation")
-            log.insert("end", f"{src.name} -> {dst.name}\n")
+            if rep.skipped:
+                log.insert("end", f"[変換しない] {src.name}\n")
+            else:
+                log.insert("end", f"{src.name} -> {dst.name}\n")
             for w in rep.warnings:
                 log.insert("end", f"    ! {w}\n")
         log.insert("end", f"\n{len(inputs)} 件処理しました\n")
@@ -422,6 +464,7 @@ def main() -> int:
     ap.add_argument("--map", help="対応表JSON (エフェクト名・キー名の追加ルール)")
     ap.add_argument("--dump-map", action="store_true", help="デフォルトの対応表を表示して終了")
     ap.add_argument("--dry-run", action="store_true", help="書き出さずに変換可否だけ確認")
+    ap.add_argument("--no-check-files", action="store_true", help="参照ファイルの存在確認をしない（見つからなくても変換する）")
     ap.add_argument(
         "--multiline",
         choices=["continuation", "escape", "raw"],
