@@ -2,6 +2,6 @@ mod components;
 
 use std::process::ExitCode;
 
-fn main() {
-    components::cli::main()
+fn main() -> ExitCode {
+    components::cli::run()
 }
