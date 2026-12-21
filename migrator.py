@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 migrator.py
 初代AviUtlのエイリアス(.exa / .exo)を、AviUtl2のエイリアス(.object)形式へ変換するツール。
