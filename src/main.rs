@@ -1,3 +1,7 @@
+mod components;
+
+use std::process::ExitCode;
+
 fn main() {
-    println!("Hello, world!");
+    components::cli::main()
 }
