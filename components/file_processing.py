@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 from .converter import Report, convert_objects
 from .parser import decode_bytes, parse_exa
@@ -29,8 +30,23 @@ def load_map(path: str | None) -> dict:
     return mp
 
 
-def convert_file(src: Path, dst: Path | None, mp: dict, ml_style: str, check_files: bool = True) -> Report:
-    report = Report(check_files=check_files)
+def remember_answers(ask: Callable[[str, str], object]) -> Callable[[str, str], object]:
+    """同じファイルを何度も聞かないように、パスごとの回答を覚えておく。"""
+    answers: dict[str, object] = {}
+
+    def resolve(where: str, path: str) -> object:
+        if path not in answers:
+            answers[path] = ask(where, path)
+        return answers[path]
+
+    return resolve
+
+
+def convert_file(
+    src: Path, dst: Path | None, mp: dict, ml_style: str, check_files: bool = True,
+    on_missing: Callable[[str, str], object] | None = None,
+) -> Report:
+    report = Report(check_files=check_files, on_missing=on_missing)
     raw = src.read_bytes()
     text = decode_bytes(raw, report.warnings)
     objects = parse_exa(text)

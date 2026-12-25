@@ -6,9 +6,13 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .parser import Effect, Obj
 from .rules import COLOR_KEY_RE, HEX_PREFIX_RE
+
+
+IGNORE = object()   # on_missing の戻り値: 元のパスのまま変換する
 
 
 @dataclass
@@ -19,24 +23,41 @@ class Report:
     skipped: bool = False                              # 変換せずスキップしたか
     check_files: bool = True
     unverifiable_noted: bool = False
+    # 見つからないファイルの扱いを問い合わせる関数 (場所, パス) -> IGNORE / 新しいパス / None(変換しない)
+    on_missing: Callable[[str, str], object] | None = None
 
 
 WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 
 
-def check_path(value: str, report: Report, where: str) -> None:
-    """ファイルパスの存在確認。見つからなければ report.missing に積む。"""
+def check_path(value: str, report: Report, where: str) -> str:
+    """
+    ファイルパスの存在確認。出力に使うパスを返す。
+    見つからず、無視も指定し直しもされなければ report.missing に積む。
+    """
     v = value.strip()
     if not v:
-        return  # 未指定は確認しない
+        return value  # 未指定は確認しない
     if os.name != "nt" and WIN_PATH_RE.match(v):
         # WindowsのパスをWindows以外で実行している場合は確認できない
         if not report.unverifiable_noted:
             report.notes.append("Windows以外で実行しているため、Windowsのパスの存在確認はできません（確認せずに変換します）")
             report.unverifiable_noted = True
-        return
-    if not Path(v).exists():
-        report.missing.append(f"{where}: {v}")
+        return value
+    if Path(v).exists():
+        return value
+
+    # 変換しないことが決まったエイリアスでは、それ以上問い合わせない
+    if report.on_missing is not None and not report.missing:
+        answer = report.on_missing(where, v)
+        if answer is IGNORE:
+            report.warnings.append(f"{where}: ファイルが見つかりませんが、元のパスのまま変換します: {v}")
+            return value
+        if answer is not None:
+            report.notes.append(f"{where}: ファイルを指定し直しました: {v} -> {answer}")
+            return str(answer)
+    report.missing.append(f"{where}: {v}")
+    return value
 
 
 def decode_hex_text(value: str, report: Report, where: str) -> str:
@@ -102,7 +123,7 @@ def convert_effect(eff: Effect, mp: dict, report: Report, where: str, ml_style: 
                 )
                 continue
         if report.check_files and (k in mp.get("path_keys", []) or new_k in mp.get("path_keys", [])):
-            check_path(v, report, where)
+            v = check_path(v, report, where)
         out.append((new_k, v))
 
     # 数値の桁数合わせ (単純な数値のみ。"0.0,100.0,..." のような移動指定は触らない)

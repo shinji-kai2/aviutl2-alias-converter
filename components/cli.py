@@ -7,9 +7,29 @@ import json
 import sys
 from pathlib import Path
 
-from .file_processing import collect_inputs, convert_file, load_map
+from .converter import IGNORE
+from .file_processing import collect_inputs, convert_file, load_map, remember_answers
 from .gui import run_gui
 from .rules import DEFAULT_MAP
+
+
+def ask_missing(where: str, path: str) -> object:
+    """見つからないファイルをどうするか、端末で尋ねる。"""
+    print(f"\nファイルが見つかりません ({where}): {path}")
+    while True:
+        try:
+            ans = input("新しいパスを入力 / i=無視して変換 / s(Enter)=変換しない > ")
+        except EOFError:
+            return None
+        ans = ans.strip().strip('"').strip("'")  # ドラッグ&ドロップで付く引用符を外す
+        if ans.lower() in ("", "s"):
+            return None
+        if ans.lower() == "i":
+            return IGNORE
+        new = Path(ans).expanduser()
+        if new.is_file():
+            return str(new.absolute())
+        print(f"そのファイルはありません: {ans}")
 
 
 def run_cli(args: argparse.Namespace) -> int:
@@ -22,11 +42,15 @@ def run_cli(args: argparse.Namespace) -> int:
     out_root = Path(args.output) if args.output else None
     total_warn = 0
     skipped = 0
+    # 対話できないとき(自動実行など)と --dry-run では尋ねない
+    on_missing = None
+    if not args.dry_run and sys.stdin is not None and sys.stdin.isatty():
+        on_missing = remember_answers(ask_missing)
     for src, base in inputs:
         dst = None
         if out_root and not args.dry_run:
             dst = out_root / src.relative_to(base).with_suffix(".object")
-        rep = convert_file(src, dst, mp, args.multiline, check_files=not args.no_check_files)
+        rep = convert_file(src, dst, mp, args.multiline, check_files=not args.no_check_files, on_missing=on_missing)
         if rep.skipped:
             mark = "SKIP"
             skipped += 1
